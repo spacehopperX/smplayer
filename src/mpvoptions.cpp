@@ -143,6 +143,19 @@ void MPVProcess::setMedia(const QString & media, bool is_playlist) {
 		arg << media;
 	}
 
+	// If playing a Blu-ray device or image, increase demuxer buffer to reduce jitter
+	if (!media.isEmpty()) {
+		QString m = media.toLower();
+		if (m.startsWith("br:") || m.startsWith("bluray:") || m.contains(".iso") || m.contains("bd:")) {
+			// Prefer demuxer max bytes when available; fall back to cache=auto.
+			if (isOptionAvailable("--demuxer-max-bytes")) {
+				arg << "--demuxer-max-bytes=16777216"; // 16 MB
+			} else {
+				arg << "--cache=auto";
+			}
+		}
+	}
+
 #ifdef CAPTURE_STREAM
 	capturing = false;
 #endif
