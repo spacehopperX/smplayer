@@ -106,8 +106,8 @@ greaterThan(QT_MAJOR_VERSION, 4) {
 		#DEFINES -= MPRIS2
 	}
 }
-greaterThan(QT_MAJOR_VERSION,5) {
-	QT+=core5compat
+isEqual(QT_MAJOR_VERSION, 5) {
+	QT += core5compat
 }
 
 contains(QT_VERSION, ^4\\.[0-3]\\..*) {
@@ -422,7 +422,8 @@ contains( DEFINES, FIND_SUBTITLES ) {
 
 	isEqual(QT_MAJOR_VERSION, 5) {
 		QT += qml
-	} else {
+	}
+	isEqual(QT_MAJOR_VERSION, 4) {
 		QT += script
 	}
 }
@@ -670,7 +671,10 @@ contains(DEFINES, USE_SMTUBE_LIB) {
 	isEqual(QT_MAJOR_VERSION, 5) {
 		QT += webkitwidgets widgets gui
 	} else {
-		QT += webkit
+		isEqual(QT_MAJOR_VERSION, 4) {
+			QT += webkit
+		}
+		# For Qt 6+, Qt WebKit is not available; build without it.
 	}
 }
 
