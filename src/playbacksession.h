@@ -274,7 +274,10 @@ private:
             const QString source = mvhevc.sourceFile();
             const MvHevcProbe info = mvhevc.probeInfo();
             if (source.isEmpty()) return;
-            if (!mvhevc.start(source, info, stereo.settings().ffmpegPath, &err,
+            const Stereo3DSettings &seekCfg = stereo.settings();
+            if (!mvhevc.start(source, info, seekCfg.ffmpegPath,
+                              seekCfg.enableStereoSubtitles, seekCfg.subtitleDepthPx, seekCfg.swapEyes,
+                              &err,
                               [this](const QString &note) { stereo.setBridgeNote(note); },
                               clamped)) {
                 stereo.setBridgeNote(err);
@@ -384,9 +387,11 @@ private:
             const auto &cfg = stereo.settings();
             if (cfg.enableMvHevcBridge) {
                 const MvHevcProbe info = MvHevcBridge::probe(file, cfg.ffmpegPath);
-                if (info.isMvHevc) {
+                if (info.isSpatial) {
                     QString err;
-                    if (!mvhevc.start(file, info, cfg.ffmpegPath, &err,
+                    if (!mvhevc.start(file, info, cfg.ffmpegPath,
+                                      cfg.enableStereoSubtitles, cfg.subtitleDepthPx, cfg.swapEyes,
+                                      &err,
                                       [this](const QString &note) { stereo.setBridgeNote(note); })) {
                         stereo.setBridgeNote(err);
                         return;
