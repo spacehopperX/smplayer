@@ -159,7 +159,7 @@ public:
     // Name mpv should open, which is the outbound end of the pair.
     QString readerName() const { return writeName; }
 
-    bool start(const QString &fromWriter, const QString &toReader, int bufferBytes) {
+    bool startRelay(const QString &fromWriter, const QString &toReader, int bufferBytes) {
         stopRelay();
         readName = fromWriter;
         writeName = toReader;
@@ -172,7 +172,7 @@ public:
             return false;
         }
         stopping.storeRelaxed(0);
-        start();
+        QThread::start();
         return true;
     }
 
@@ -353,7 +353,7 @@ public:
 #ifdef Q_OS_WIN
         const QString inPipe = QString("\\\\.\\pipe\\smplayer_mvhevc_in_%1").arg(pipeId);
         const QString outPipe = QString("\\\\.\\pipe\\smplayer_mvhevc_out_%1").arg(pipeId);
-        if (!outRelay.start(inPipe, outPipe, 8 * 1024 * 1024)) {
+        if (!outRelay.startRelay(inPipe, outPipe, 8 * 1024 * 1024)) {
             if (errorOut) *errorOut = QStringLiteral("Failed to create the named pipes for the MV-HEVC bridge.");
             return false;
         }

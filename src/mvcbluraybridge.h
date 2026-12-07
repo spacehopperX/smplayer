@@ -405,7 +405,7 @@ public:
 #ifdef Q_OS_WIN
         const QString inPipe = QString("\\\\.\\pipe\\smplayer_mvc_in_%1").arg(pipeId);
         const QString outPipe = QString("\\\\.\\pipe\\smplayer_mvc_out_%1").arg(pipeId);
-        if (!outRelay.start(inPipe, outPipe, 8 * 1024 * 1024)) {
+        if (!outRelay.startRelay(inPipe, outPipe, 8 * 1024 * 1024)) {
             if (errorOut) *errorOut = QStringLiteral("Failed to create the named pipe for the Blu-ray 3D bridge.");
             stop(keepExistingMount);
             return false;
