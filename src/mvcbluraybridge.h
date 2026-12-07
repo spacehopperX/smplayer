@@ -46,123 +46,6 @@ struct MvcBlurayProbe {
 };
 
 #ifdef Q_OS_WIN
-class WinNamedPipeFeeder : public QThread {
-public:
-    WinNamedPipeFeeder() = default;
-    ~WinNamedPipeFeeder() override { closePipe(); }
-
-    bool create(const QString &name) {
-        closePipe();
-        pipeName = name;
-        const std::wstring wname = name.toStdWString();
-        handle = CreateNamedPipeW(
-            wname.c_str(),
-            PIPE_ACCESS_OUTBOUND,
-            PIPE_TYPE_BYTE | PIPE_WAIT,
-            1,
-            4 * 1024 * 1024,
-            4 * 1024 * 1024,
-            0,
-            nullptr);
-        if (handle == INVALID_HANDLE_VALUE) return false;
-
-        stopping.storeRelaxed(0);
-        eof.storeRelaxed(0);
-        start();
-        return true;
-    }
-
-    QString name() const { return pipeName; }
-
-    void push(const QByteArray &data) {
-        if (data.isEmpty() || stopping.loadRelaxed()) return;
-        QMutexLocker lk(&mtx);
-        while (!stopping.loadRelaxed() && queueBytes > 32 * 1024 * 1024) {
-            spaceCv.wait(&mtx, 50);
-        }
-        if (stopping.loadRelaxed()) return;
-        queue.enqueue(data);
-        queueBytes += data.size();
-        cv.wakeOne();
-    }
-
-    void finishInput() {
-        eof.storeRelaxed(1);
-        cv.wakeOne();
-    }
-
-    void closePipe() {
-        stopping.storeRelaxed(1);
-        eof.storeRelaxed(1);
-        cv.wakeAll();
-        spaceCv.wakeAll();
-        if (handle != INVALID_HANDLE_VALUE) {
-            const std::wstring wname = pipeName.toStdWString();
-            HANDLE dummy = CreateFileW(wname.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-            if (dummy != INVALID_HANDLE_VALUE) CloseHandle(dummy);
-        }
-        if (isRunning()) {
-            wait(1500);
-        }
-        if (handle != INVALID_HANDLE_VALUE) {
-            DisconnectNamedPipe(handle);
-            CloseHandle(handle);
-            handle = INVALID_HANDLE_VALUE;
-        }
-        QMutexLocker lk(&mtx);
-        queue.clear();
-        queueBytes = 0;
-    }
-
-protected:
-    void run() override {
-        if (!ConnectNamedPipe(handle, nullptr)) {
-            if (GetLastError() != ERROR_PIPE_CONNECTED) return;
-        }
-        while (!stopping.loadRelaxed()) {
-            QByteArray chunk;
-            {
-                QMutexLocker lk(&mtx);
-                while (!stopping.loadRelaxed() && !eof.loadRelaxed() && queue.isEmpty()) {
-                    cv.wait(&mtx, 100);
-                }
-                if (stopping.loadRelaxed()) break;
-                if (queue.isEmpty()) {
-                    if (eof.loadRelaxed()) break;
-                    continue;
-                }
-                chunk = queue.dequeue();
-                queueBytes -= chunk.size();
-                spaceCv.wakeOne();
-            }
-            const char *ptr = chunk.constData();
-            int remaining = chunk.size();
-            while (remaining > 0 && !stopping.loadRelaxed()) {
-                DWORD written = 0;
-                if (!WriteFile(handle, ptr, static_cast<DWORD>(remaining), &written, nullptr) || written == 0) {
-                    stopping.storeRelaxed(1);
-                    spaceCv.wakeAll();
-                    break;
-                }
-                ptr += written;
-                remaining -= static_cast<int>(written);
-            }
-        }
-        FlushFileBuffers(handle);
-    }
-
-private:
-    QString pipeName;
-    HANDLE handle = INVALID_HANDLE_VALUE;
-    QMutex mtx;
-    QWaitCondition cv;
-    QWaitCondition spaceCv;
-    QQueue<QByteArray> queue;
-    qint64 queueBytes = 0;
-    QAtomicInt stopping{0};
-    QAtomicInt eof{0};
-};
-
 // Direct Blu-ray 3D BDAV (192-byte MPEG-TS) demuxer.
 // Reassembles complete PES packets for PID 0x1011 (AVC base) and PID 0x1012 (MVC dependent)
 // before feeding them to FRIMDecode64, ensuring pristine stream headers and perfect L/R sync.
@@ -513,23 +396,23 @@ public:
         }
 
         const quint32 pipeId = QRandomGenerator::global()->generate();
+        // A named pipe serves a single client, so the mux process and mpv
+        // cannot share one endpoint: FFmpeg writes to the inbound pipe and
+        // mpv opens the outbound one, with a relay thread in between.
+        QString outTarget;
 #ifdef Q_OS_WIN
-        const QString finalPipeName = QString("\\\\.\\pipe\\smplayer_mvc_out_%1").arg(pipeId);
-        const std::wstring wname = finalPipeName.toStdWString();
-        outPipeHandle = CreateNamedPipeW(
-            wname.c_str(),
-            PIPE_ACCESS_INBOUND,
-            PIPE_TYPE_BYTE | PIPE_WAIT,
-            1,
-            8 * 1024 * 1024,
-            8 * 1024 * 1024,
-            0,
-            nullptr);
-        const QString outTarget = finalPipeName;
-        activeUrl = finalPipeName;
+        const QString inPipe = QString("\\\\.\\pipe\\smplayer_mvc_in_%1").arg(pipeId);
+        const QString outPipe = QString("\\\\.\\pipe\\smplayer_mvc_out_%1").arg(pipeId);
+        if (!outRelay.start(inPipe, outPipe, 8 * 1024 * 1024)) {
+            if (errorOut) *errorOut = QStringLiteral("Failed to create the named pipe for the Blu-ray 3D bridge.");
+            stop(keepExistingMount);
+            return false;
+        }
+        outTarget = inPipe;
+        activeUrl = outRelay.readerName();
 #else
         const quint16 port = 10000 + (pipeId % 50000);
-        const QString outTarget = QString("tcp://127.0.0.1:%1?listen=1").arg(port);
+        outTarget = QString("tcp://127.0.0.1:%1?listen=1").arg(port);
         activeUrl = QString("tcp://127.0.0.1:%1").arg(port);
 #endif
 
@@ -716,10 +599,7 @@ public:
         if (ssifDemux) { ssifDemux->stopDemux(); ssifDemux.reset(); }
         if (basePipe) { basePipe->closePipe(); basePipe.reset(); }
         if (depPipe) { depPipe->closePipe(); depPipe.reset(); }
-        if (outPipeHandle != INVALID_HANDLE_VALUE) {
-            CloseHandle(outPipeHandle);
-            outPipeHandle = INVALID_HANDLE_VALUE;
-        }
+        outRelay.stopRelay();
 #endif
         stopProcess(frimProc);
         stopProcess(muxProc);
@@ -833,7 +713,7 @@ private:
     std::unique_ptr<WinNamedPipeFeeder> basePipe;
     std::unique_ptr<WinNamedPipeFeeder> depPipe;
     std::unique_ptr<SsifDemuxThread> ssifDemux;
-    HANDLE outPipeHandle = INVALID_HANDLE_VALUE;
+    WinNamedPipeRelay outRelay;
 #endif
     std::unique_ptr<QProcess> frimProc;
     std::unique_ptr<QProcess> muxProc;

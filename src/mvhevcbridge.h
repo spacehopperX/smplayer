@@ -2,20 +2,238 @@
 #ifndef MVHEVCBRIDGE_H
 #define MVHEVCBRIDGE_H
 
+#include <QAtomicInt>
+#include <QByteArray>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
 #include <QObject>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QProcess>
+#include <QQueue>
 #include <QRandomGenerator>
+#include <QThread>
 #include <QStandardPaths>
 #include <QString>
 #include <QStringList>
+#include <QWaitCondition>
 #include <functional>
 #include <memory>
 #ifdef Q_OS_WIN
 #include <windows.h>
 #endif
+
+// The 3D bridges move their video between FFmpeg and mpv over Windows named
+// pipes, so both helpers are Windows only.
+#ifdef Q_OS_WIN
+class WinNamedPipeFeeder : public QThread {
+public:
+    WinNamedPipeFeeder() = default;
+    ~WinNamedPipeFeeder() override { closePipe(); }
+
+    void setQueueCap(int bytes) { queueCapBytes = qMax(1, bytes); }
+
+    bool create(const QString &name, int bufferBytes = 4 * 1024 * 1024) {
+        closePipe();
+        pipeName = name;
+        const std::wstring wname = name.toStdWString();
+        handle = CreateNamedPipeW(
+            wname.c_str(),
+            PIPE_ACCESS_OUTBOUND,
+            PIPE_TYPE_BYTE | PIPE_WAIT,
+            1,
+            static_cast<DWORD>(bufferBytes),
+            static_cast<DWORD>(bufferBytes),
+            0,
+            nullptr);
+        if (handle == INVALID_HANDLE_VALUE) return false;
+
+        stopping.storeRelaxed(0);
+        eof.storeRelaxed(0);
+        start();
+        return true;
+    }
+
+    QString name() const { return pipeName; }
+
+    void push(const QByteArray &data) {
+        if (data.isEmpty() || stopping.loadRelaxed() || handle == INVALID_HANDLE_VALUE) return;
+        QMutexLocker lk(&mtx);
+        while (!stopping.loadRelaxed() && queueBytes > queueCapBytes) {
+            spaceCv.wait(&mtx, 50);
+        }
+        if (stopping.loadRelaxed()) return;
+        queue.enqueue(data);
+        queueBytes += data.size();
+        cv.wakeOne();
+    }
+
+    void finishInput() {
+        eof.storeRelaxed(1);
+        cv.wakeOne();
+    }
+
+    void closePipe() {
+        stopping.storeRelaxed(1);
+        eof.storeRelaxed(1);
+        cv.wakeAll();
+        spaceCv.wakeAll();
+        if (handle != INVALID_HANDLE_VALUE) {
+            const std::wstring wname = pipeName.toStdWString();
+            HANDLE dummy = CreateFileW(wname.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (dummy != INVALID_HANDLE_VALUE) CloseHandle(dummy);
+        }
+        if (isRunning()) {
+            wait(1500);
+        }
+        if (handle != INVALID_HANDLE_VALUE) {
+            DisconnectNamedPipe(handle);
+            CloseHandle(handle);
+            handle = INVALID_HANDLE_VALUE;
+        }
+        QMutexLocker lk(&mtx);
+        queue.clear();
+        queueBytes = 0;
+    }
+
+protected:
+    void run() override {
+        if (!ConnectNamedPipe(handle, nullptr)) {
+            if (GetLastError() != ERROR_PIPE_CONNECTED) return;
+        }
+        while (!stopping.loadRelaxed()) {
+            QByteArray chunk;
+            {
+                QMutexLocker lk(&mtx);
+                while (!stopping.loadRelaxed() && !eof.loadRelaxed() && queue.isEmpty()) {
+                    cv.wait(&mtx, 100);
+                }
+                if (stopping.loadRelaxed()) break;
+                if (queue.isEmpty()) {
+                    if (eof.loadRelaxed()) break;
+                    continue;
+                }
+                chunk = queue.dequeue();
+                queueBytes -= chunk.size();
+                spaceCv.wakeOne();
+            }
+            const char *ptr = chunk.constData();
+            int remaining = chunk.size();
+            while (remaining > 0 && !stopping.loadRelaxed()) {
+                DWORD written = 0;
+                if (!WriteFile(handle, ptr, static_cast<DWORD>(remaining), &written, nullptr) || written == 0) {
+                    stopping.storeRelaxed(1);
+                    spaceCv.wakeAll();
+                    break;
+                }
+                ptr += written;
+                remaining -= static_cast<int>(written);
+            }
+        }
+        FlushFileBuffers(handle);
+    }
+
+private:
+    QString pipeName;
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    QMutex mtx;
+    QWaitCondition cv;
+    QWaitCondition spaceCv;
+    QQueue<QByteArray> queue;
+    qint64 queueBytes = 0;
+    QAtomicInt stopping{0};
+    QAtomicInt eof{0};
+    int queueCapBytes = 32 * 1024 * 1024;
+};
+
+// Links a writer and a reader that cannot share one named pipe, because a
+// named pipe only ever serves one client. FFmpeg writes to the inbound end and
+// mpv opens the outbound end; this thread carries the bytes between them off
+// the GUI thread.
+class WinNamedPipeRelay : public QThread {
+public:
+    WinNamedPipeRelay() = default;
+    ~WinNamedPipeRelay() override { stopRelay(); }
+
+    // Name mpv should open, which is the outbound end of the pair.
+    QString readerName() const { return writeName; }
+
+    bool start(const QString &fromWriter, const QString &toReader, int bufferBytes) {
+        stopRelay();
+        readName = fromWriter;
+        writeName = toReader;
+        readHandle = createEndpoint(fromWriter, PIPE_ACCESS_INBOUND, bufferBytes);
+        if (readHandle == INVALID_HANDLE_VALUE) return false;
+        writeHandle = createEndpoint(toReader, PIPE_ACCESS_OUTBOUND, bufferBytes);
+        if (writeHandle == INVALID_HANDLE_VALUE) {
+            CloseHandle(readHandle);
+            readHandle = INVALID_HANDLE_VALUE;
+            return false;
+        }
+        stopping.storeRelaxed(0);
+        start();
+        return true;
+    }
+
+    void stopRelay() {
+        stopping.storeRelaxed(1);
+        if (isRunning()) wait(2000);
+        closeEndpoint(readHandle);
+        closeEndpoint(writeHandle);
+    }
+
+protected:
+    void run() override {
+        if (!waitClient(writeHandle) || !waitClient(readHandle)) return;
+        QByteArray buffer(2 * 1024 * 1024, '\0');
+        while (!stopping.loadRelaxed()) {
+            DWORD read = 0;
+            if (!ReadFile(readHandle, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr) || read == 0) break;
+            const char *ptr = buffer.constData();
+            DWORD remaining = read;
+            while (remaining > 0 && !stopping.loadRelaxed()) {
+                DWORD written = 0;
+                if (!WriteFile(writeHandle, ptr, remaining, &written, nullptr) || written == 0) {
+                    stopping.storeRelaxed(1);
+                    break;
+                }
+                ptr += written;
+                remaining -= written;
+            }
+        }
+        FlushFileBuffers(writeHandle);
+    }
+
+private:
+    HANDLE createEndpoint(const QString &name, DWORD access, int bufferBytes) {
+        const std::wstring wname = name.toStdWString();
+        return CreateNamedPipeW(wname.c_str(), access, PIPE_TYPE_BYTE | PIPE_WAIT, 1,
+                                static_cast<DWORD>(bufferBytes), static_cast<DWORD>(bufferBytes),
+                                0, nullptr);
+    }
+
+    bool waitClient(HANDLE handle) {
+        if (handle == INVALID_HANDLE_VALUE) return false;
+        if (ConnectNamedPipe(handle, nullptr)) return true;
+        return GetLastError() == ERROR_PIPE_CONNECTED;
+    }
+
+    void closeEndpoint(HANDLE &handle) {
+        if (handle != INVALID_HANDLE_VALUE) {
+            DisconnectNamedPipe(handle);
+            CloseHandle(handle);
+            handle = INVALID_HANDLE_VALUE;
+        }
+    }
+
+    QString readName;
+    QString writeName;
+    HANDLE readHandle = INVALID_HANDLE_VALUE;
+    HANDLE writeHandle = INVALID_HANDLE_VALUE;
+    QAtomicInt stopping{0};
+};
+#endif // Q_OS_WIN
 
 struct MvHevcProbe {
     bool isSpatial = false;
@@ -128,22 +346,21 @@ public:
         }
 
         const quint32 pipeId = QRandomGenerator::global()->generate();
+        // A named pipe serves a single client, so FFmpeg and mpv cannot share
+        // one endpoint: FFmpeg writes to the inbound pipe and mpv opens the
+        // outbound one, with a relay thread in between.
+        QString outTarget;
 #ifdef Q_OS_WIN
-        const QString pipeName = QString("\\\\.\\pipe\\smplayer_mvhevc_%1").arg(pipeId);
-        const std::wstring wname = pipeName.toStdWString();
-        pipeHandle = CreateNamedPipeW(
-            wname.c_str(),
-            PIPE_ACCESS_INBOUND,
-            PIPE_TYPE_BYTE | PIPE_WAIT,
-            1,
-            8 * 1024 * 1024,
-            8 * 1024 * 1024,
-            0,
-            nullptr);
-        const QString outTarget = pipeName;
-        activeUrl = pipeName;
+        const QString inPipe = QString("\\\\.\\pipe\\smplayer_mvhevc_in_%1").arg(pipeId);
+        const QString outPipe = QString("\\\\.\\pipe\\smplayer_mvhevc_out_%1").arg(pipeId);
+        if (!outRelay.start(inPipe, outPipe, 8 * 1024 * 1024)) {
+            if (errorOut) *errorOut = QStringLiteral("Failed to create the named pipes for the MV-HEVC bridge.");
+            return false;
+        }
+        outTarget = inPipe;
+        activeUrl = outRelay.readerName();
 #else
-        const QString outTarget = QString("tcp://127.0.0.1:%1?listen=1").arg(10000 + (pipeId % 50000));
+        outTarget = QString("tcp://127.0.0.1:%1?listen=1").arg(10000 + (pipeId % 50000));
         activeUrl = QString("tcp://127.0.0.1:%1").arg(10000 + (pipeId % 50000));
 #endif
 
@@ -238,10 +455,7 @@ public:
             activeProc.reset();
         }
 #ifdef Q_OS_WIN
-        if (pipeHandle != INVALID_HANDLE_VALUE) {
-            CloseHandle(pipeHandle);
-            pipeHandle = INVALID_HANDLE_VALUE;
-        }
+        outRelay.stopRelay();
 #endif
         activeUrl.clear();
         activeSummary.clear();
@@ -262,7 +476,7 @@ public:
 private:
     std::unique_ptr<QProcess> activeProc;
 #ifdef Q_OS_WIN
-    HANDLE pipeHandle = INVALID_HANDLE_VALUE;
+    WinNamedPipeRelay outRelay;
 #endif
     QString activeUrl;
     QString activeSummary;
