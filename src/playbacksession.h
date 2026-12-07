@@ -279,7 +279,7 @@ private:
                               seekCfg.enableStereoSubtitles, seekCfg.subtitleDepthPx, seekCfg.swapEyes,
                               &err,
                               [this](const QString &note) { stereo.setBridgeNote(note); },
-                              clamped, seekCfg.bridgeOutput()) {
+                              clamped, seekCfg.bridgeOutput())) {
                 stereo.setBridgeNote(err);
                 return;
             }
@@ -292,7 +292,7 @@ private:
             if (!mvc.start(info, cfg.ffmpegPath, cfg.frimDecodePath,
                            cfg.enableStereoSubtitles, cfg.subtitleDepthPx, cfg.swapEyes,
                            &err, [this](const QString &note) { stereo.setBridgeNote(note); },
-                           clamped, cfg.bridgeOutput()) {
+                           clamped, cfg.bridgeOutput())) {
                 stereo.setBridgeNote(err);
                 return;
             }
@@ -393,7 +393,7 @@ private:
                                       cfg.enableStereoSubtitles, cfg.subtitleDepthPx, cfg.swapEyes,
                                       &err,
                                       [this](const QString &note) { stereo.setBridgeNote(note); },
-                                      cfg.bridgeOutput()) {
+                                      0.0, cfg.bridgeOutput())) {
                         stereo.setBridgeNote(err);
                         return;
                     }
@@ -409,7 +409,7 @@ private:
                     if (!mvc.start(info, cfg.ffmpegPath, cfg.frimDecodePath,
                                    cfg.enableStereoSubtitles, cfg.subtitleDepthPx, cfg.swapEyes,
                                    &err, [this](const QString &note) { stereo.setBridgeNote(note); },
-                                   cfg.bridgeOutput()) {
+                                   0.0, cfg.bridgeOutput())) {
                         stereo.setBridgeNote(err);
                         return;
                     }
