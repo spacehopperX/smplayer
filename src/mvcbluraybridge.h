@@ -101,7 +101,9 @@ protected:
                     headerLen = 9 + p[8];
                 }
                 if (pes.size() > headerLen) {
-                    out->push(QByteArray::fromRawData(pes.constData() + headerLen, pes.size() - headerLen));
+                    // The caller clears and refills pes straight after this, so
+                    // the queued chunk has to own its bytes.
+                    out->push(QByteArray(pes.constData() + headerLen, pes.size() - headerLen));
                 }
             }
             pes.clear();
