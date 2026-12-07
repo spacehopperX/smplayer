@@ -385,7 +385,8 @@ public:
                bool swapEyes = false,
                QString *errorOut = nullptr,
                std::function<void(const QString &)> onBridgeNote = nullptr,
-               double startSec = 0.0) {
+               double startSec = 0.0,
+               const BridgeOutputSettings &output = BridgeOutputSettings()) {
         const bool keepExistingMount = (!info.mountedIsoPath.isEmpty() && info.mountedIsoPath == mountedIso);
         stop(keepExistingMount);
         mountedIso = info.mountedIsoPath;
@@ -398,28 +399,42 @@ public:
         }
 
         const quint32 pipeId = QRandomGenerator::global()->generate();
-        // A named pipe serves a single client, so the mux process and mpv
-        // cannot share one endpoint: FFmpeg writes to the inbound pipe and
-        // mpv opens the outbound one, with a relay thread in between.
-        QString outTarget;
+        // Named pipes are the Windows default because SMPlayer creates both
+        // endpoints before anything launches, so neither the mux process nor
+        // mpv can lose a startup race. Loopback TCP takes SMPlayer's relay
+        // thread out of the byte path, and is the only choice off Windows.
+        bool useTcp = true;
+        QString transportName = QStringLiteral("tcp");
 #ifdef Q_OS_WIN
-        const QString inPipe = QString("\\\\.\\pipe\\smplayer_mvc_in_%1").arg(pipeId);
-        const QString outPipe = QString("\\\\.\\pipe\\smplayer_mvc_out_%1").arg(pipeId);
-        if (!outRelay.startRelay(inPipe, outPipe, 8 * 1024 * 1024)) {
-            if (errorOut) *errorOut = QStringLiteral("Failed to create the named pipe for the Blu-ray 3D bridge.");
-            stop(keepExistingMount);
-            return false;
+        useTcp = (output.transport == BridgeOutputSettings::TransportTcp);
+        transportName = useTcp ? QStringLiteral("tcp") : QStringLiteral("pipes");
+#endif
+
+        QString outTarget;
+        quint16 tcpPort = 0;
+        if (useTcp) {
+            tcpPort = static_cast<quint16>(10000 + (pipeId % 50000));
+            outTarget = QString("tcp://127.0.0.1:%1?listen=1").arg(tcpPort);
+            activeUrl = QString("tcp://127.0.0.1:%1").arg(tcpPort);
         }
-        outTarget = inPipe;
-        activeUrl = outRelay.readerName();
-#else
-        const quint16 port = 10000 + (pipeId % 50000);
-        outTarget = QString("tcp://127.0.0.1:%1?listen=1").arg(port);
-        activeUrl = QString("tcp://127.0.0.1:%1").arg(port);
+#ifdef Q_OS_WIN
+        else {
+            const QString inPipe = QString("\\\\.\\pipe\\smplayer_mvc_in_%1").arg(pipeId);
+            const QString outPipe = QString("\\\\.\\pipe\\smplayer_mvc_out_%1").arg(pipeId);
+            if (!outRelay.startRelay(inPipe, outPipe, 8 * 1024 * 1024)) {
+                if (errorOut) *errorOut = QStringLiteral("Failed to create the named pipe for the Blu-ray 3D bridge.");
+                stop(keepExistingMount);
+                return false;
+            }
+            outTarget = inPipe;
+            activeUrl = outRelay.readerName();
+        }
 #endif
 
         const bool overlayPgs = (burnStereoPgs && info.hasSubtitles);
         const int halfShift = (swapEyes ? -pgsDepthPx : pgsDepthPx) / 2;
+
+        const BridgeEncoderChoice encoder = bridgeChooseEncoder(ffmpeg, output.codec);
 
         intentionalStop = false;
         stderrLog.clear();
@@ -449,7 +464,7 @@ public:
                  << "-filter_complex" << filter
                  << "-map" << "[v]"
                  << "-map" << "0:a:0?"
-                 << "-c:v" << "rawvideo" << "-pix_fmt" << "yuv420p"
+                 << encoder.args
                  << "-c:a" << "pcm_s16le"
                  << "-f" << "nut"
                  << "-y" << outTarget;
@@ -507,7 +522,7 @@ public:
             }
 
             muxArgs << "-map" << "1:a:0?"
-                    << "-c:v" << "rawvideo" << "-pix_fmt" << "yuv420p"
+                    << encoder.args
                     << "-c:a" << "pcm_s16le"
                     << "-f" << "nut"
                     << "-y" << outTarget;
@@ -586,9 +601,17 @@ public:
             }
         }
 
-        activeSummary = overlayPgs
-            ? (info.summary + QStringLiteral(" + 3D PGS subs"))
-            : info.summary;
+        // The mux process owns the output endpoint, so its readiness is what
+        // tells mpv that a loopback connection will be accepted.
+        if (tcpPort && !bridgeWaitForTcpListener(tcpPort, muxProc.get(), 12000)) {
+            if (errorOut) *errorOut = QStringLiteral("FFmpeg never opened its loopback port for the Blu-ray 3D bridge.");
+            stop(keepExistingMount);
+            return false;
+        }
+
+        activeSummary = info.summary;
+        if (overlayPgs) activeSummary += QStringLiteral(" + 3D PGS subs");
+        activeSummary += QString(" (%1/%2)").arg(transportName, encoder.name);
         activeProbe = info;
         activeSeekOffsetSec = startSec;
         return true;

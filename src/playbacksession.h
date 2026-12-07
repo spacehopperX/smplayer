@@ -279,7 +279,7 @@ private:
                               seekCfg.enableStereoSubtitles, seekCfg.subtitleDepthPx, seekCfg.swapEyes,
                               &err,
                               [this](const QString &note) { stereo.setBridgeNote(note); },
-                              clamped)) {
+                              clamped, seekCfg.bridgeOutput()) {
                 stereo.setBridgeNote(err);
                 return;
             }
@@ -292,7 +292,7 @@ private:
             if (!mvc.start(info, cfg.ffmpegPath, cfg.frimDecodePath,
                            cfg.enableStereoSubtitles, cfg.subtitleDepthPx, cfg.swapEyes,
                            &err, [this](const QString &note) { stereo.setBridgeNote(note); },
-                           clamped)) {
+                           clamped, cfg.bridgeOutput()) {
                 stereo.setBridgeNote(err);
                 return;
             }
@@ -392,7 +392,8 @@ private:
                     if (!mvhevc.start(file, info, cfg.ffmpegPath,
                                       cfg.enableStereoSubtitles, cfg.subtitleDepthPx, cfg.swapEyes,
                                       &err,
-                                      [this](const QString &note) { stereo.setBridgeNote(note); })) {
+                                      [this](const QString &note) { stereo.setBridgeNote(note); },
+                                      cfg.bridgeOutput()) {
                         stereo.setBridgeNote(err);
                         return;
                     }
@@ -407,7 +408,8 @@ private:
                     QString err;
                     if (!mvc.start(info, cfg.ffmpegPath, cfg.frimDecodePath,
                                    cfg.enableStereoSubtitles, cfg.subtitleDepthPx, cfg.swapEyes,
-                                   &err, [this](const QString &note) { stereo.setBridgeNote(note); })) {
+                                   &err, [this](const QString &note) { stereo.setBridgeNote(note); },
+                                   cfg.bridgeOutput()) {
                         stereo.setBridgeNote(err);
                         return;
                     }

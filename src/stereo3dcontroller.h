@@ -45,6 +45,8 @@ struct Stereo3DSettings {
     QString ffmpegPath;
     bool enableMvcBlurayBridge = true;
     QString frimDecodePath;
+    int bridgeTransport = BridgeOutputSettings::TransportAuto;
+    int bridgeCodec = BridgeOutputSettings::CodecAuto;
     bool enableStereoSubtitles = true;
     int subtitleDepthPx = 8;
     int subtitleFontSize = 52;
@@ -64,6 +66,8 @@ struct Stereo3DSettings {
         cfg.ffmpegPath = s.value("ffmpegPath").toString();
         cfg.enableMvcBlurayBridge = s.value("enableMvcBlurayBridge", true).toBool();
         cfg.frimDecodePath = s.value("frimDecodePath").toString();
+        cfg.bridgeTransport = s.value("bridgeTransport", BridgeOutputSettings::TransportAuto).toInt();
+        cfg.bridgeCodec = s.value("bridgeCodec", BridgeOutputSettings::CodecAuto).toInt();
         cfg.enableStereoSubtitles = s.value("enableStereoSubtitles", true).toBool();
         cfg.subtitleDepthPx = s.value("subtitleDepthPx", 8).toInt();
         cfg.subtitleFontSize = s.value("subtitleFontSize", 52).toInt();
@@ -84,11 +88,21 @@ struct Stereo3DSettings {
         s.setValue("ffmpegPath", ffmpegPath);
         s.setValue("enableMvcBlurayBridge", enableMvcBlurayBridge);
         s.setValue("frimDecodePath", frimDecodePath);
+        s.setValue("bridgeTransport", bridgeTransport);
+        s.setValue("bridgeCodec", bridgeCodec);
         s.setValue("enableStereoSubtitles", enableStereoSubtitles);
         s.setValue("subtitleDepthPx", subtitleDepthPx);
         s.setValue("subtitleFontSize", subtitleFontSize);
         s.setValue("subtitleMarginY", subtitleMarginY);
         s.sync();
+    }
+
+    // Settings for the two real-time bridges, which live in their own headers.
+    BridgeOutputSettings bridgeOutput() const {
+        BridgeOutputSettings out;
+        out.transport = bridgeTransport;
+        out.codec = bridgeCodec;
+        return out;
     }
 };
 
@@ -196,6 +210,26 @@ public:
             if (!chosen.isEmpty()) frimEdit->setText(chosen);
         });
 
+        transportCombo = new QComboBox(this);
+        transportCombo->addItem(tr("Auto (named pipes on Windows, loopback TCP elsewhere)"),
+                                BridgeOutputSettings::TransportAuto);
+        transportCombo->addItem(tr("Named pipes (SMPlayer relays the bytes, no startup race)"),
+                                BridgeOutputSettings::TransportNamedPipes);
+        transportCombo->addItem(tr("Loopback TCP (FFmpeg feeds mpv directly)"),
+                                BridgeOutputSettings::TransportTcp);
+        setComboByData(transportCombo, initial.bridgeTransport);
+        transportCombo->setToolTip(tr("Named pipes add a relay thread inside SMPlayer. Loopback TCP lets FFmpeg hand the stream to mpv by itself."));
+        form->addRow(tr("Bridge transport:"), transportCombo);
+
+        codecCombo = new QComboBox(this);
+        codecCombo->addItem(tr("Auto (QSV, then NVENC, then x264)"), BridgeOutputSettings::CodecAuto);
+        codecCombo->addItem(tr("Uncompressed rawvideo"), BridgeOutputSettings::CodecRaw);
+        codecCombo->addItem(tr("H.264 (h264_qsv or libx264)"), BridgeOutputSettings::CodecH264);
+        codecCombo->addItem(tr("HEVC (hevc_nvenc or libx265)"), BridgeOutputSettings::CodecHevc);
+        setComboByData(codecCombo, initial.bridgeCodec);
+        codecCombo->setToolTip(tr("Frame-packed rawvideo needs about 149 MB/s, which overruns a relay thread. Compressing the bridge stream keeps either transport in real time."));
+        form->addRow(tr("Bridge stream codec:"), codecCombo);
+
         root->addLayout(form);
 
         swapCheck = new QCheckBox(tr("Swap Left / Right eyes"), this);
@@ -257,6 +291,8 @@ public:
         cfg.ffmpegPath = ffmpegEdit->text().trimmed();
         cfg.enableMvcBlurayBridge = mvcBlurayCheck->isChecked();
         cfg.frimDecodePath = frimEdit->text().trimmed();
+        cfg.bridgeTransport = transportCombo->currentData().toInt();
+        cfg.bridgeCodec = codecCombo->currentData().toInt();
         cfg.enableStereoSubtitles = stereoSubCheck->isChecked();
         cfg.subtitleDepthPx = subDepthSpin->value();
         cfg.subtitleFontSize = subFontSpin->value();
@@ -278,6 +314,8 @@ private:
     QSpinBox *subMarginSpin;
     QLineEdit *ffmpegEdit;
     QLineEdit *frimEdit;
+    QComboBox *transportCombo;
+    QComboBox *codecCombo;
     QCheckBox *swapCheck;
     QCheckBox *stereoSubCheck;
     QCheckBox *mvHevcCheck;

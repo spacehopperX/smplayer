@@ -6,13 +6,18 @@
 #include <QByteArray>
 #include <QCoreApplication>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFileInfo>
+#include <QHash>
+#include <QHostAddress>
 #include <QObject>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QProcess>
 #include <QQueue>
 #include <QRandomGenerator>
+#include <QSet>
+#include <QTcpServer>
 #include <QThread>
 #include <QStandardPaths>
 #include <QString>
@@ -235,6 +240,144 @@ private:
 };
 #endif // Q_OS_WIN
 
+// How a bridge hands its decoded output to mpv, and how that stream is
+// compressed on the way there.
+//
+// A Windows named pipe serves one client, so FFmpeg and mpv cannot share an
+// endpoint and SMPlayer's relay thread has to carry every byte. Loopback TCP
+// lets FFmpeg and mpv talk to each other with SMPlayer out of the path.
+// Neither transport can keep up with uncompressed yuv420p at frame-packed
+// sizes (1920x2160 at 24 fps is about 149 MB/s, and 4K MV-HEVC is four times
+// that), which is what the encoders below exist for.
+struct BridgeOutputSettings {
+    enum Transport { TransportAuto = 0, TransportNamedPipes = 1, TransportTcp = 2 };
+    enum Codec { CodecAuto = 0, CodecRaw = 1, CodecH264 = 2, CodecHevc = 3 };
+
+    int transport = TransportAuto;
+    int codec = CodecAuto;
+};
+
+// Which video encoders the configured FFmpeg build lists. Support varies from
+// build to build, so ask each executable once and reuse the answer.
+inline QSet<QString> bridgeAvailableEncoders(const QString &ffmpeg) {
+    static QHash<QString, QSet<QString>> cache;
+    if (cache.contains(ffmpeg)) return cache.value(ffmpeg);
+
+    QSet<QString> names;
+    QProcess probe;
+    probe.start(ffmpeg, QStringList{"-hide_banner", "-loglevel", "error", "-encoders"});
+    if (probe.waitForFinished(5000) && probe.exitCode() == 0) {
+        const QString listing = QString::fromUtf8(probe.readAllStandardOutput());
+        for (const QString &line : listing.split('\n')) {
+            const QStringList parts = line.split(' ', Qt::SkipEmptyParts);
+            if (parts.size() >= 2 && parts[0].size() == 6 && parts[0].startsWith('V')) {
+                names.insert(parts[1]);
+            }
+        }
+    }
+    cache.insert(ffmpeg, names);
+    return names;
+}
+
+// Encoder arguments for one of the names bridgeAvailableEncoders can report.
+// Anything unrecognised comes back as uncompressed rawvideo.
+inline QStringList bridgeEncoderArgsFor(const QString &name) {
+    if (name == QLatin1String("h264_qsv")) {
+        return QStringList{"-c:v", name, "-preset", "veryfast",
+                           "-global_quality", "24", "-look_ahead", "0"};
+    }
+    if (name == QLatin1String("hevc_nvenc")) {
+        return QStringList{"-c:v", name, "-preset", "fast", "-tune", "ll",
+                           "-rc", "cqp", "-qp_i", "20", "-qp_p", "20"};
+    }
+    if (name == QLatin1String("libx264")) {
+        return QStringList{"-c:v", name, "-preset", "ultrafast", "-tune", "zerolatency",
+                           "-crf", "18", "-pix_fmt", "yuv420p",
+                           "-g", "30", "-keyint_min", "30", "-sc_threshold", "0"};
+    }
+    if (name == QLatin1String("libx265")) {
+        return QStringList{"-c:v", name, "-preset", "ultrafast", "-crf", "22",
+                           "-pix_fmt", "yuv420p", "-x265-params", "keyint=30:min-keyint=30"};
+    }
+    return QStringList{"-c:v", "rawvideo", "-pix_fmt", "yuv420p"};
+}
+
+struct BridgeEncoderChoice {
+    QString name;
+    QStringList args;
+};
+
+// Whether FFmpeg can drive these arguments end to end over a tenth of a second
+// of test frames. Listing an encoder is not proof: QSV is compiled into many
+// FFmpeg builds whose host has no MediaSDK runtime, and that failure only
+// surfaces once the encoder is asked to start.
+inline bool bridgeEncoderRuns(const QString &ffmpeg, const QStringList &encodeArgs) {
+    QProcess test;
+    QStringList args{"-hide_banner", "-loglevel", "error", "-nostdin",
+                     "-f", "lavfi", "-i", "color=c=black:s=256x256:r=24:d=0.1"};
+    args << encodeArgs << "-f" << "null" << "-";
+    test.start(ffmpeg, args);
+    return test.waitForFinished(4000) && test.exitCode() == 0;
+}
+
+// Encoder for the bridge output, in the order each Codec prefers. QSV and
+// NVENC leave the CPU free for FRIMDecode64 and the multiview decode, while
+// x264 and x265 are the portable fallbacks. Uncompressed rawvideo remains when
+// nothing encoded is usable, and is what CodecRaw asks for directly. The first
+// attempt for a given FFmpeg build runs a test encode per candidate and the
+// answer is then reused, which keeps seeks from paying for it again.
+inline BridgeEncoderChoice bridgeChooseEncoder(const QString &ffmpeg, int codec) {
+    static QHash<QString, BridgeEncoderChoice> cache;
+    const QString key = ffmpeg + QStringLiteral("|") + QString::number(codec);
+    if (cache.contains(key)) return cache.value(key);
+
+    BridgeEncoderChoice choice{QStringLiteral("raw"), bridgeEncoderArgsFor(QString())};
+    if (codec != BridgeOutputSettings::CodecRaw) {
+        const QSet<QString> available = bridgeAvailableEncoders(ffmpeg);
+        QStringList candidates;
+        if (codec == BridgeOutputSettings::CodecHevc) {
+            candidates = QStringList{QStringLiteral("hevc_nvenc"), QStringLiteral("libx265")};
+        } else if (codec == BridgeOutputSettings::CodecH264) {
+            candidates = QStringList{QStringLiteral("h264_qsv"), QStringLiteral("libx264")};
+        } else {
+            candidates = QStringList{QStringLiteral("h264_qsv"), QStringLiteral("hevc_nvenc"),
+                                     QStringLiteral("libx264")};
+        }
+        // A rawvideo control run tells a build with no lavfi test source apart
+        // from a host where the encoders genuinely cannot start.
+        const bool canSelfTest = bridgeEncoderRuns(ffmpeg, choice.args);
+        for (const QString &name : candidates) {
+            if (!available.contains(name)) continue;
+            const QStringList args = bridgeEncoderArgsFor(name);
+            if (!canSelfTest || bridgeEncoderRuns(ffmpeg, args)) {
+                choice.name = name;
+                choice.args = args;
+                break;
+            }
+        }
+    }
+
+    cache.insert(key, choice);
+    return choice;
+}
+
+// FFmpeg binds its loopback listener only after it has opened and analysed the
+// input, and mpv gives up on the first refused connection. Trying to bind the
+// same port tells us whether that listener exists yet, without consuming the
+// single pending connection that mpv needs.
+inline bool bridgeWaitForTcpListener(quint16 port, const QProcess *proc, int timeoutMs) {
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < timeoutMs) {
+        if (proc && proc->state() == QProcess::NotRunning) return false;
+        QTcpServer probe;
+        if (!probe.listen(QHostAddress::LocalHost, port)) return true;
+        probe.close();
+        QThread::msleep(50);
+    }
+    return false;
+}
+
 struct MvHevcProbe {
     bool isSpatial = false;
     int leftView = 0;
@@ -336,7 +479,8 @@ public:
                bool swapEyes = false,
                QString *errorOut = nullptr,
                std::function<void(const QString &)> onBridgeNote = nullptr,
-               double startSec = 0.0) {
+               double startSec = 0.0,
+               const BridgeOutputSettings &output = BridgeOutputSettings()) {
         stop();
 
         const QString ffmpeg = findExecutable(configuredFfmpeg, "ffmpeg");
@@ -346,22 +490,35 @@ public:
         }
 
         const quint32 pipeId = QRandomGenerator::global()->generate();
-        // A named pipe serves a single client, so FFmpeg and mpv cannot share
-        // one endpoint: FFmpeg writes to the inbound pipe and mpv opens the
-        // outbound one, with a relay thread in between.
-        QString outTarget;
+        // Named pipes are the Windows default because SMPlayer creates both
+        // endpoints before anything launches, so neither FFmpeg nor mpv can
+        // lose a startup race. Loopback TCP takes SMPlayer's relay thread out
+        // of the byte path, and is the only choice off Windows.
+        bool useTcp = true;
+        QString transportName = QStringLiteral("tcp");
 #ifdef Q_OS_WIN
-        const QString inPipe = QString("\\\\.\\pipe\\smplayer_mvhevc_in_%1").arg(pipeId);
-        const QString outPipe = QString("\\\\.\\pipe\\smplayer_mvhevc_out_%1").arg(pipeId);
-        if (!outRelay.startRelay(inPipe, outPipe, 8 * 1024 * 1024)) {
-            if (errorOut) *errorOut = QStringLiteral("Failed to create the named pipes for the MV-HEVC bridge.");
-            return false;
+        useTcp = (output.transport == BridgeOutputSettings::TransportTcp);
+        transportName = useTcp ? QStringLiteral("tcp") : QStringLiteral("pipes");
+#endif
+
+        QString outTarget;
+        quint16 tcpPort = 0;
+        if (useTcp) {
+            tcpPort = static_cast<quint16>(10000 + (pipeId % 50000));
+            outTarget = QString("tcp://127.0.0.1:%1?listen=1").arg(tcpPort);
+            activeUrl = QString("tcp://127.0.0.1:%1").arg(tcpPort);
         }
-        outTarget = inPipe;
-        activeUrl = outRelay.readerName();
-#else
-        outTarget = QString("tcp://127.0.0.1:%1?listen=1").arg(10000 + (pipeId % 50000));
-        activeUrl = QString("tcp://127.0.0.1:%1").arg(10000 + (pipeId % 50000));
+#ifdef Q_OS_WIN
+        else {
+            const QString inPipe = QString("\\\\.\\pipe\\smplayer_mvhevc_in_%1").arg(pipeId);
+            const QString outPipe = QString("\\\\.\\pipe\\smplayer_mvhevc_out_%1").arg(pipeId);
+            if (!outRelay.startRelay(inPipe, outPipe, 8 * 1024 * 1024)) {
+                if (errorOut) *errorOut = QStringLiteral("Failed to create the named pipes for the MV-HEVC bridge.");
+                return false;
+            }
+            outTarget = inPipe;
+            activeUrl = outRelay.readerName();
+        }
 #endif
 
         const bool overlayPgs = (burnStereoPgs && info.hasSubtitles);
@@ -386,11 +543,13 @@ public:
         if (startSec > 0.0) {
             args << "-ss" << QString::number(startSec, 'f', 3);
         }
+        const BridgeEncoderChoice encoder = bridgeChooseEncoder(ffmpeg, output.codec);
+
         args << "-i" << sourceFile
              << "-filter_complex" << filter
              << "-map" << "[v]"
              << "-map" << "0:a:0?"
-             << "-c:v" << "rawvideo" << "-pix_fmt" << "yuv420p"
+             << encoder.args
              << "-c:a" << "pcm_s16le"
              << "-f" << "nut"
              << "-y" << outTarget;
@@ -432,10 +591,16 @@ public:
             return false;
         }
 
+        if (tcpPort && !bridgeWaitForTcpListener(tcpPort, proc.get(), 12000)) {
+            if (errorOut) *errorOut = QStringLiteral("FFmpeg never opened its loopback port for the MV-HEVC bridge.");
+            stop();
+            return false;
+        }
+
         activeProc = std::move(proc);
-        activeSummary = overlayPgs
-            ? (info.summary + QStringLiteral(" + 3D PGS subs"))
-            : info.summary;
+        activeSummary = info.summary;
+        if (overlayPgs) activeSummary += QStringLiteral(" + 3D PGS subs");
+        activeSummary += QString(" (%1/%2)").arg(transportName, encoder.name);
         activeProbe = info;
         activeSource = sourceFile;
         activeSeekOffsetSec = startSec;
