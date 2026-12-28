@@ -27,6 +27,12 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: smplayer-dev/smplayer-build
+          # Pinned to the last mpv that starts unattended. The 2026-12-27
+          # mpv update in that repo links mpv.exe against vulkan-1.dll, which
+          # hosted runners have no loader for, so the runtime smoke test below
+          # aborts with STATUS_DLL_NOT_FOUND (0xC0000135). Move this ref when
+          # the package is known to run without a Vulkan loader present.
+          ref: 0d951beebfaa2e8be724f84f2f725d725b69d6f5
           path: harness
       - name: Checkout application sources
         uses: actions/checkout@v4
