@@ -106,8 +106,8 @@ greaterThan(QT_MAJOR_VERSION, 4) {
 		#DEFINES -= MPRIS2
 	}
 }
-greaterThan(QT_MAJOR_VERSION,5) {
-	QT+=core5compat
+greaterThan(QT_MAJOR_VERSION,5):qtHaveModule(core5compat) {
+	QT += core5compat
 }
 
 contains(QT_VERSION, ^4\\.[0-3]\\..*) {
@@ -421,8 +421,8 @@ contains( DEFINES, FIND_SUBTITLES ) {
                findsubtitles/qrestapi/qGirderAPI.cpp findsubtitles/osclient.cpp
 
 	isEqual(QT_MAJOR_VERSION, 5) {
-		QT += qml
-	} else {
+		qtHaveModule(qml): QT += qml
+	} else:qtHaveModule(script) {
 		QT += script
 	}
 }
@@ -667,9 +667,10 @@ contains( DEFINES, USE_SHM|USE_COREVIDEO_BUFFER ) {
 
 contains(DEFINES, USE_SMTUBE_LIB) {
 	LIBS += -L../smtube -lsmtube
-	isEqual(QT_MAJOR_VERSION, 5) {
+	isEqual(QT_MAJOR_VERSION, 5):qtHaveModule(webkitwidgets) {
 		QT += webkitwidgets widgets gui
-	} else {
+	}
+	isEqual(QT_MAJOR_VERSION, 4):qtHaveModule(webkit) {
 		QT += webkit
 	}
 }

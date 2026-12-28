@@ -137,6 +137,19 @@ void MPVProcess::setMedia(const QString & media, bool is_playlist) {
 	arg << "--term-status-msg=.";
 #endif
 
+	// Blu-ray sources and the 3D bridge pipes are unseekable, high bitrate
+	// streams. mpv leaves the cache off for a pipe, which starves the demuxer
+	// and plays as stutter, so ask for a real cache and size it for the rate.
+	if (!media.isEmpty()) {
+		const QString m = media.toLower();
+		const bool bluray = m.startsWith("br:") || m.startsWith("bd:") || m.startsWith("bluray:") || m.endsWith(".iso");
+		const bool bridge_stream = m.startsWith("\\\\.\\pipe\\smplayer_") || m.startsWith("tcp://127.0.0.1:");
+		if (bluray || bridge_stream) {
+			if (isOptionAvailable("--cache")) arg << "--cache=yes";
+			if (isOptionAvailable("--demuxer-max-bytes")) arg << "--demuxer-max-bytes=157286400";
+		}
+	}
+
 	if (is_playlist) {
 		arg << "--playlist=" + media;
 	} else {

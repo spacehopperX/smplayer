@@ -63,7 +63,13 @@ cd ..
 cd src
 lrelease smplayer.pro
 qmake "DEFINES += %qmake_defs%"
+if not errorlevel 1 goto qmake_ok
+echo qmake failed, script aborted
+cd ..
+exit /b 1
+:qmake_ok
 mingw32-make -j%NUMBER_OF_PROCESSORS%
+set make_errorlevel=%errorlevel%
 
 if [%errorlevel%]==[0] (
   if [%build_smtube%]==[true] (
@@ -81,8 +87,7 @@ if [%errorlevel%]==[0] (
   )
 ) else (
 echo Compilation error, script aborted
-:: Resets errorlevel to 0
-ver >nul
+exit /b %make_errorlevel%
 )
 
 :end
